@@ -1,19 +1,9 @@
--- FusionGear window controller and event router for WoW 3.3.5a
--- WoW loads modules in the order listed in FusionGear.toc
--- F is shared addon table used by all FusionGear Lua files
--- Core creates panels after PLAYER_LOGIN and keeps views in sync
--- InspectEquip handles source rows and item source descriptions
--- Equipment handles item snapshots, slot labels and gem markers
--- GearScore displays values from original GearScoreLite API
--- No duplicate GearScore formulas are used by FusionGear
--- Tooltip and statistics have their own modules
+-- FusionGear: window controller and event router for WoW 3.3.5a
+-- Creates panels after PLAYER_LOGIN and keeps Character and Inspect views in sync
 local _, F = ...
 
--- Equipment slots used by both player and Inspect panels
--- First value is inventory slot ID used by Blizzard API
--- Second value is suffix of Blizzard equipment button name
--- Keep order stable so labels and source rows match equipment
-local slots = {
+-- { inventory slot ID, suffix of the Blizzard equipment button name }
+F.EquipmentSlots = {
     { 1, "HeadSlot" }, { 2, "NeckSlot" }, { 3, "ShoulderSlot" },
     { 5, "ChestSlot" }, { 6, "WaistSlot" }, { 7, "LegsSlot" },
     { 8, "FeetSlot" }, { 9, "WristSlot" }, { 10, "HandsSlot" },
@@ -23,21 +13,33 @@ local slots = {
     { 17, "SecondaryHandSlot" }, { 18, "RangedSlot" },
 }
 
-F.EquipmentSlots = slots
+local TOGGLE_ON = { 1, 0.82, 0.22 }
+local TOGGLE_OFF = { 0.85, 0.85, 0.85 }
 
--- Create single font string without a global frame name
--- Optional width lets several panels reuse this helper
-local function MakeText(parent, font, width)
+local function MakeText(parent, font)
     local text = parent:CreateFontString(nil, "OVERLAY", font)
-    if width then
-        text:SetWidth(width)
-    end
     text:SetJustifyH("LEFT")
     return text
 end
 
--- Create shared background and title for side panels
--- Character and Inspect use separate frame instances
+local function SetShown(frame, visible)
+    if visible then
+        frame:Show()
+    else
+        frame:Hide()
+    end
+end
+
+local function OptionName(inspect)
+    return inspect and "showInspectPanel" or "showPanel"
+end
+
+local function Print(text)
+    DEFAULT_CHAT_FRAME:AddMessage("FusionGear: " .. text)
+end
+
+-- Side panels
+
 local function CreatePanelShell(name)
     local panel = CreateFrame("Frame", name, UIParent)
     panel:SetSize(390, 488)
@@ -58,12 +60,9 @@ local function CreatePanelShell(name)
     title:SetText("FusionGear")
 
     panel:Hide()
-
     return panel
 end
 
--- Create tab button with fixed destination
--- Click changes player panel only
 local function CreateTabButton(panel, text, x, tab)
     local button = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
     button:SetSize(110, 22)
@@ -75,8 +74,6 @@ local function CreateTabButton(panel, text, x, tab)
     return button
 end
 
--- Build player side panel with Stats and Item Sources tabs
--- Stat rows are prepared before initial tab selection
 function F:CreatePanel()
     local panel = CreatePanelShell("FusionGearPanel")
     panel.statsButton = CreateTabButton(panel, "Statistics", 12, "stats")
@@ -88,14 +85,9 @@ function F:CreatePanel()
     self:SetTab("stats")
 end
 
--- Build separate Inspect panel when Blizzard InspectUI exists
--- Inspect shows sources and average item level but no player stats
 function F:CreateInspectPanel()
-    if self.inspectPanel or not InspectFrame then
-        return
-    end
-
     local panel = CreatePanelShell("FusionGearInspectPanel")
+
     local heading = MakeText(panel, "GameFontNormal")
     heading:SetPoint("TOPLEFT", panel, "TOPLEFT", 15, -38)
     heading:SetText("Item Sources")
@@ -104,89 +96,60 @@ function F:CreateInspectPanel()
     self.inspectSourcesFrame = self:CreateSourceList(panel)
 end
 
--- Share visibility logic between both player tabs
--- Missing frame is valid before lazy Blizzard UI loads
-local function SetFrameVisible(frame, visible)
-    if not frame then
-        return
-    end
-
-    if visible then
-        frame:Show()
-    else
-        frame:Hide()
-    end
-end
-
--- Select player panel tab without changing Inspect panel
--- Panel height differs because source list needs more space
 function F:SetTab(name)
-    if name ~= "stats" and name ~= "sources" then
-        return
-    end
+    local stats = name == "stats"
+    local panel = self.panel
 
     self.currentTab = name
+    panel:SetHeight(stats and 428 or 488)
 
-    if self.panel then
-        self.panel:SetHeight(name == "sources" and 488 or 428)
-        if name == "stats" then
-            self.panel.statsButton:Disable()
-            self.panel.sourcesButton:Enable()
-        else
-            self.panel.statsButton:Enable()
-            self.panel.sourcesButton:Disable()
-        end
+    if stats then
+        panel.statsButton:Disable()
+        panel.sourcesButton:Enable()
+    else
+        panel.statsButton:Enable()
+        panel.sourcesButton:Disable()
     end
 
-    SetFrameVisible(self.statsFrame, name == "stats")
-    SetFrameVisible(self.sourcesFrame, name == "sources")
-
+    SetShown(self.statsFrame, stats)
+    SetShown(self.sourcesFrame, not stats)
     self:Refresh()
 end
 
--- Read unit token from Blizzard InspectFrame
--- Token can disappear when target changes or frame closes
+-- Inspect state
+
 function F:GetInspectUnit()
     local unit = InspectFrame and InspectFrame.unit
     if unit and UnitExists(unit) then
         return unit
     end
-    return nil
 end
 
--- Keep Inspect state tied to current unit GUID
--- One GUID identifies one inspected character
--- Reset markers and rows only when inspected identity changes
--- INSPECT_READY can be delayed and is not sole data source
+-- Reset inspect data only when the inspected character changes
 function F:SyncInspectGuid(guid)
     if guid == self.inspectGuid then
         return
     end
 
     self.inspectGuid = guid
-
     self:ClearInspectSummary()
     self:ClearInspectSources()
     self:ResetEquipmentCache("Inspect")
 end
 
--- Collect available Inspect equipment using native API
--- Never block entire panel just because INSPECT_READY is late
--- Inspect data is asynchronous and may arrive in several updates
--- Current unit may have incomplete item data during load
 function F:RefreshInspect()
-    if not self.inspectPanel or not InspectFrame or not InspectFrame:IsShown() then
-        return nil
+    if not self.inspectPanel or not InspectFrame:IsShown() then
+        return
     end
 
     local unit = self:GetInspectUnit()
     local guid = unit and UnitGUID(unit)
     self:SyncInspectGuid(guid)
+    self:ApplyRaceBackground(InspectModelFrame, unit)
 
-    -- No valid target means all slot labels must be empty
     if not unit or not guid then
         self:RefreshSlotLabels("Inspect", {})
-        return nil
+        return
     end
 
     local items = self:ReadEquipment(unit)
@@ -195,25 +158,17 @@ function F:RefreshInspect()
     return unit, items
 end
 
--- Update visible character views from fresh item snapshots
--- Each visible unit is read once and shared by labels and source rows
--- Character and Inspect read distinct units and never share items
--- Stats and sources are refreshed only for selected tab
 function F:Refresh()
-    if not self.slotLabels then
-        return
-    end
-
     local playerItems
-    if PaperDollFrame and PaperDollFrame:IsShown() then
+    if PaperDollFrame:IsShown() then
         playerItems = self:ReadEquipment("player")
         self:RefreshSlotLabels("Character", playerItems)
         self:RefreshAverage("player", playerItems)
     end
 
-    local inspectedUnit, inspectedItems = self:RefreshInspect()
+    local _, inspectedItems = self:RefreshInspect()
 
-    if self.panel and self.panel:IsShown() then
+    if self.panel:IsShown() then
         if self.currentTab == "stats" then
             self:RefreshStats()
         else
@@ -226,29 +181,19 @@ function F:Refresh()
     end
 end
 
--- Show enabled panel state through toggle button text color
--- Inspect option must not fall back to player option when false
 function F:UpdateButtons()
     for prefix, button in pairs(self.toggleButtons) do
-        local inspect = prefix == "Inspect"
-        local enabled = FusionGearDB.showPanel
-        if inspect then
-            enabled = FusionGearDB.showInspectPanel
-        end
+        local enabled = FusionGearDB[OptionName(prefix == "Inspect")]
         if button.fgEnabled ~= enabled then
-            local label = button:GetFontString()
-            if enabled then
-                label:SetTextColor(1, 0.82, 0.22)
-            else
-                label:SetTextColor(0.85, 0.85, 0.85)
-            end
             button.fgEnabled = enabled
+            button:GetFontString():SetTextColor(unpack(enabled and TOGGLE_ON or TOGGLE_OFF))
         end
     end
 end
 
--- Choose side with enough free screen space
--- Prefer right side until window approaches screen edge
+-- Panel placement
+
+-- Prefer the right side until the window gets close to the screen edge
 function F:GetPanelSide(parent, panel)
     local right = parent:GetRight()
     local left = parent:GetLeft()
@@ -264,8 +209,7 @@ function F:GetPanelSide(parent, panel)
     return "RIGHT"
 end
 
--- Keep side panel inside current UI screen bounds
--- Offsets account for panel width and window position
+-- Offset that keeps the panel inside the screen
 function F:GetPanelOffset(parent, panel, side)
     local screenLeft = UIParent:GetLeft() or 0
     local screenRight = UIParent:GetRight()
@@ -283,8 +227,6 @@ function F:GetPanelOffset(parent, panel, side)
     return -18
 end
 
--- Anchor panel to moving Blizzard character window
--- Keep chosen side and offset for later comparison
 function F:AnchorPanel(parent, panel, side, offset)
     if not parent or not panel then
         return
@@ -303,8 +245,7 @@ function F:AnchorPanel(parent, panel, side, offset)
     panel:SetFrameLevel(parent:GetFrameLevel() + 8)
 end
 
--- Check for changed anchor without moving panel each frame
--- Prevents needless layout updates while character window is still
+-- Re-anchor only when the parent window has moved enough to change the result
 function F:SyncPanelPosition(panel, parent)
     if not panel or not panel:IsShown() or not parent or not parent:IsShown() then
         return
@@ -316,162 +257,252 @@ function F:SyncPanelPosition(panel, parent)
     end
 end
 
--- Use space left by hidden Blizzard stat categories
--- Model moves without replacing equipment slot buttons
-function F:ExpandCharacterModel()
-    if not CharacterModelFrame then
+-- Race background behind the 3D model
+
+-- UnitRace file name -> DressUpBackground texture set
+-- If a client lacks a set, point it to another race, e.g. Gnome = "Dwarf"
+local RACE_BACKGROUNDS = {
+    Human = "Human",
+    Dwarf = "Dwarf",
+    NightElf = "NightElf",
+    Gnome = "Gnome",
+    Draenei = "Draenei",
+    Orc = "Orc",
+    Scourge = "Scourge",
+    Tauren = "Tauren",
+    Troll = "Troll",
+    BloodElf = "BloodElf",
+}
+
+local BACKGROUND_PATH = "Interface\\DressUpFrame\\DressUpBackground-"
+
+-- Keeps GearScore and Item Level text readable (1 = full brightness)
+local BACKGROUND_DIM = 0.82
+
+-- DressUp art is four tiles: 256x255 and 62x255 on top, 256x128 and 62x128 below
+-- The visible area is 318x331, so bottom tiles show only 76 of 128 rows
+local ART_WIDTH, ART_HEIGHT = 318, 331
+local ART_LEFT_WIDTH, ART_TOP_HEIGHT = 256, 255
+local ART_BOTTOM_TILE_HEIGHT, ART_BOTTOM_HEIGHT = 128, 76
+
+-- Textures live on the parent frame so the model frame always renders in front
+-- Later only the top-left tile is sized and the bottom-left tile gets a height,
+-- the other tiles follow their corners
+local function CreateModelBackground(model)
+    local parent = model:GetParent()
+    local tiles = {}
+    for index = 1, 4 do
+        local tile = parent:CreateTexture(nil, "ARTWORK")
+        tile:SetVertexColor(BACKGROUND_DIM, BACKGROUND_DIM, BACKGROUND_DIM)
+        tile:Hide()
+        tiles[index] = tile
+    end
+
+    local topLeft, topRight, bottomLeft, bottomRight = unpack(tiles)
+
+    topLeft:SetPoint("TOPLEFT", model, "TOPLEFT")
+
+    topRight:SetPoint("BOTTOMLEFT", topLeft, "BOTTOMRIGHT")
+    topRight:SetPoint("TOPRIGHT", model, "TOPRIGHT")
+
+    bottomLeft:SetPoint("TOPLEFT", topLeft, "BOTTOMLEFT")
+    bottomLeft:SetPoint("TOPRIGHT", topLeft, "BOTTOMRIGHT")
+    bottomLeft:SetTexCoord(0, 1, 0, ART_BOTTOM_HEIGHT / ART_BOTTOM_TILE_HEIGHT)
+
+    bottomRight:SetPoint("TOPLEFT", topLeft, "BOTTOMRIGHT")
+    bottomRight:SetPoint("BOTTOMRIGHT", model, "BOTTOMRIGHT")
+    bottomRight:SetTexCoord(0, 1, 0, ART_BOTTOM_HEIGHT / ART_BOTTOM_TILE_HEIGHT)
+
+    return tiles
+end
+
+-- Layout and textures are rewritten only when size or race changes
+function F:ApplyRaceBackground(model, unit)
+    if not model then
         return
     end
+
+    local tiles = model.fgBackground
+    if not tiles then
+        tiles = CreateModelBackground(model)
+        model.fgBackground = tiles
+    end
+
+    local width, height = model:GetWidth(), model:GetHeight()
+    if tiles.width ~= width or tiles.height ~= height then
+        tiles.width, tiles.height = width, height
+
+        local topHeight = height * ART_TOP_HEIGHT / ART_HEIGHT
+        tiles[1]:SetSize(width * ART_LEFT_WIDTH / ART_WIDTH, topHeight)
+        tiles[3]:SetHeight(height - topHeight)
+    end
+
+    local key = unit and RACE_BACKGROUNDS[select(2, UnitRace(unit))]
+    if key == tiles.key then
+        return
+    end
+
+    tiles.key = key
+    for index, tile in ipairs(tiles) do
+        if key then
+            tile:SetTexture(BACKGROUND_PATH .. key .. index)
+            tile:Show()
+        else
+            tile:Hide()
+        end
+    end
+end
+
+-- Model takes the space left by hidden Blizzard stat categories
+function F:ExpandCharacterModel()
     CharacterModelFrame:ClearAllPoints()
     CharacterModelFrame:SetPoint("TOPLEFT", PaperDollFrame, "TOPLEFT", 65, -78)
     CharacterModelFrame:SetSize(233, 294)
+    self:ApplyRaceBackground(CharacterModelFrame, "player")
 end
 
--- Show correct panel for active Blizzard character view
--- Hide opposite panel so both panels never overlap
--- Read per-view visibility from independent saved options
+-- View switching
+
+-- Show the panel of the active view and hide the other one
 function F:ShowFor(view)
     local inspect = view == "inspect"
     local parent = inspect and InspectFrame or CharacterFrame
-    local panel = inspect and self.inspectPanel or self.panel
-    local other = inspect and self.panel or self.inspectPanel
-    if not panel or not parent or not parent:IsShown() then
+    if not parent:IsShown() then
         return
     end
+
+    local panel = inspect and self.inspectPanel or self.panel
+    local other = inspect and self.panel or self.inspectPanel
 
     self.activeView = view
     if other then
         other:Hide()
     end
+
     self:AnchorPanel(parent, panel)
-    -- Frame OnUpdate is enabled only for visible Blizzard equipment windows
-    if self.ticker then
-        self.ticker:Show()
-    end
-    local setting = inspect and "showInspectPanel" or "showPanel"
-    local visible = FusionGearDB[setting]
-    -- Open Outfitter window covers player panel
+    self.ticker:Show()
+
+    local visible = FusionGearDB[OptionName(inspect)]
+    -- An open Outfitter window covers the player panel
     if not inspect and OutfitterFrame and OutfitterFrame:IsShown() then
         visible = false
     end
-    SetFrameVisible(panel, visible)
+
+    SetShown(panel, visible)
     self:UpdateButtons()
     self:Refresh()
 end
 
--- Change visibility option for player or Inspect independently
--- Opening different view first enables its panel
+local function ShowPlayerView()
+    F:ShowFor("player")
+end
+
+local function ShowInspectView()
+    F:ShowFor("inspect")
+end
+
+-- Opening a different view enables its panel, repeating the call toggles it
 function F:TogglePanel(view)
     view = view or self.activeView or "player"
-    local setting = view == "inspect" and "showInspectPanel" or "showPanel"
+    local option = OptionName(view == "inspect")
+
     if self.activeView == view then
-        FusionGearDB[setting] = not FusionGearDB[setting]
+        FusionGearDB[option] = not FusionGearDB[option]
     else
-        FusionGearDB[setting] = true
+        FusionGearDB[option] = true
     end
+
     self:ShowFor(view)
 end
 
--- Create small button beside ranged equipment slot
--- Player button opens Stats and Inspect button opens Sources
--- Keep native equipment slots clickable
 function F:CreateToggle(prefix, parent)
+    local inspect = prefix == "Inspect"
     local rangedSlot = _G[prefix .. "RangedSlot"]
-    if not parent or not rangedSlot then
-        return
-    end
+
     local button = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
     button:SetSize(48, 30)
-    button:SetText(prefix == "Inspect" and "Sources" or "Stats")
-    -- Place player Stats button left of the bottom equipment row
-    if prefix == "Character" and CharacterMainHandSlot then
-        button:SetPoint("RIGHT", CharacterMainHandSlot, "LEFT", -8, -7)
-    else
+    button:SetText(inspect and "Sources" or "Stats")
+
+    if inspect then
         button:SetPoint("LEFT", rangedSlot, "RIGHT", 55, -7)
+    else
+        button:SetPoint("RIGHT", CharacterMainHandSlot, "LEFT", -8, -7)
     end
+
     button:SetFrameLevel(rangedSlot:GetFrameLevel() + 5)
     button:SetScript("OnClick", function()
-        F:TogglePanel(prefix == "Inspect" and "inspect" or "player")
+        F:TogglePanel(inspect and "inspect" or "player")
     end)
-    button:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    button:SetScript("OnEnter", function(frame)
+        GameTooltip:SetOwner(frame, "ANCHOR_RIGHT")
         GameTooltip:SetText("Show / Hide FusionGear", 1, 0.82, 0.35)
         GameTooltip:Show()
     end)
     button:SetScript("OnLeave", function()
         GameTooltip:Hide()
     end)
+
     self.toggleButtons[prefix] = button
     self:UpdateButtons()
 end
 
--- InspectUI is loaded by Blizzard only when requested
--- Create inspect widgets and attach handlers once
--- Hide stored inspect view when InspectFrame closes
+-- InspectUI is loaded by Blizzard on demand
 function F:HookInspect()
     if self.inspectHooked or not InspectFrame then
         return
     end
     self.inspectHooked = true
+
     self:CreateSlotLabels("Inspect")
     self:CreateInspectPanel()
     self:CreateToggle("Inspect", InspectPaperDollFrame)
     self:CreateInspectSummary()
-    InspectFrame:HookScript("OnShow", function()
-        F:ShowFor("inspect")
-    end)
+
+    InspectFrame:HookScript("OnShow", ShowInspectView)
+    InspectFrame:HookScript("OnMouseDown", ShowInspectView)
     InspectFrame:HookScript("OnHide", function()
         F.inspectGuid = nil
         F:ResetEquipmentCache("Inspect")
-        if F.inspectPanel then
-            F.inspectPanel:Hide()
-        end
-        if PaperDollFrame and PaperDollFrame:IsShown() then
+        F.inspectPanel:Hide()
+
+        if PaperDollFrame:IsShown() then
             F:ShowFor("player")
-        elseif F.ticker then
+        else
             F.ticker:Hide()
         end
     end)
-    InspectFrame:HookScript("OnMouseDown", function()
-        F:ShowFor("inspect")
-    end)
+
     if InspectFrame:IsShown() then
         self:ShowFor("inspect")
     end
 end
 
--- Write defaults only when saved option does not exist
--- Preserve settings chosen in earlier sessions
-local function SetDefaultOption(name, value)
-    if FusionGearDB[name] == nil then
-        FusionGearDB[name] = value
-    end
-end
+-- Initialization
 
--- Build FusionGear UI after PLAYER_LOGIN
--- Validate saved settings before markers use them
--- Hook existing Blizzard frames instead of replacing scripts
 function F:Initialize()
     -- Corrupt SavedVariables should not break login
     if type(FusionGearDB) ~= "table" then
         FusionGearDB = {}
     end
-    SetDefaultOption("showPanel", true)
-    SetDefaultOption("showInspectPanel", true)
+    for _, option in ipairs({ "showPanel", "showInspectPanel" }) do
+        if FusionGearDB[option] == nil then
+            FusionGearDB[option] = true
+        end
+    end
     if type(FusionGearDB.iconAlpha) ~= "number" or
         FusionGearDB.iconAlpha ~= FusionGearDB.iconAlpha then
         FusionGearDB.iconAlpha = 0.80
     end
     FusionGearDB.iconAlpha = math.max(0.2, math.min(1, FusionGearDB.iconAlpha))
+
     self.slotLabels = {}
     self.toggleButtons = {}
 
-    -- Hide Blizzard attribute category area to make room for addon
-    -- Keep original PaperDoll slots and helper functions intact
+    -- Blizzard attribute categories are replaced by the FusionGear panel
     if CharacterAttributesFrame then
         CharacterAttributesFrame:Hide()
-        CharacterAttributesFrame:HookScript("OnShow", function(self)
-            self:Hide()
+        CharacterAttributesFrame:HookScript("OnShow", function(frame)
+            frame:Hide()
         end)
     end
 
@@ -482,57 +513,49 @@ function F:Initialize()
     self:CreateToggle("Character", PaperDollFrame)
     self:HookInspect()
 
-    -- Closing player window must not hide an open Inspect view
+    local function ShowCharacter()
+        F:ExpandCharacterModel()
+        F:PositionGearScore()
+        F:ShowFor("player")
+    end
+
+    -- Closing the player window must not hide an open Inspect view
     local function RestoreInspectPanel()
-        if F.panel then
-            F.panel:Hide()
-        end
+        F.panel:Hide()
         if InspectFrame and InspectFrame:IsShown() then
             F:ShowFor("inspect")
-        elseif F.ticker then
+        else
             F.ticker:Hide()
         end
     end
 
-    if PaperDollFrame then
-        PaperDollFrame:HookScript("OnShow", function()
-            F:ExpandCharacterModel()
-            F:PositionGearScore()
-            F:ShowFor("player")
-        end)
-        PaperDollFrame:HookScript("OnHide", RestoreInspectPanel)
-    end
-    if CharacterFrame then
-        CharacterFrame:HookScript("OnMouseDown", function()
-            F:ShowFor("player")
-        end)
-        CharacterFrame:HookScript("OnHide", RestoreInspectPanel)
-    end
-    -- OutfitterFrame is created by its XML before PLAYER_LOGIN
-    -- ShowFor reads its state so other callers keep panel hidden too
+    PaperDollFrame:HookScript("OnShow", ShowCharacter)
+    PaperDollFrame:HookScript("OnHide", RestoreInspectPanel)
+    CharacterFrame:HookScript("OnMouseDown", ShowPlayerView)
+    CharacterFrame:HookScript("OnHide", RestoreInspectPanel)
+
     if OutfitterFrame then
         OutfitterFrame:HookScript("OnShow", function()
             F.panel:Hide()
         end)
         OutfitterFrame:HookScript("OnHide", function()
-            -- OnHide also fires when Character window or tab closes
+            -- Also fires when the character window closes
             if F.activeView == "player" and PaperDollFrame:IsVisible() then
                 F:ShowFor("player")
             end
         end)
     end
-    if PaperDollFrame and PaperDollFrame:IsShown() then
-        self:ExpandCharacterModel()
-        self:PositionGearScore()
-        self:ShowFor("player")
+
+    if PaperDollFrame:IsShown() then
+        ShowCharacter()
     end
 end
 
--- Listen only to events affecting character data or late item cache
--- Stat changes update visible values without rescanning slots
+-- Events
+
 local events = CreateFrame("Frame")
--- Fast events handled by Blizzard stat proxy functions
--- UNIT events use first argument as unit token
+
+-- Stat-only events refresh only the statistics tab
 local statEvents = {
     UNIT_AURA = true,
     UNIT_STATS = true,
@@ -548,67 +571,65 @@ local statEvents = {
     PLAYER_DAMAGE_DONE_MODS = true,
 }
 
-for event in pairs(statEvents) do
-    events:RegisterEvent(event)
-end
-
--- Equipment and Inspect changes use full item refresh path
-local otherEvents = {
-    "PLAYER_LOGIN", "ADDON_LOADED", "PLAYER_EQUIPMENT_CHANGED",
-    "UNIT_INVENTORY_CHANGED", "INSPECT_READY", "PLAYER_TARGET_CHANGED",
-    "GET_ITEM_INFO_RECEIVED", "PLAYER_ENTERING_WORLD",
+-- Inventory events are batched by the ticker
+local inventoryEvents = {
+    PLAYER_EQUIPMENT_CHANGED = true,
+    UNIT_INVENTORY_CHANGED = true,
+    GET_ITEM_INFO_RECEIVED = true,
 }
-for _, event in ipairs(otherEvents) do
-    events:RegisterEvent(event)
+
+local otherEvents = {
+    PLAYER_LOGIN = true,
+    ADDON_LOADED = true,
+    INSPECT_READY = true,
+    PLAYER_TARGET_CHANGED = true,
+    PLAYER_ENTERING_WORLD = true,
+}
+
+local function RegisterAll(set)
+    for event in pairs(set) do
+        events:RegisterEvent(event)
+    end
 end
 
--- Ignore changes from unrelated party and raid units
--- Allow player and currently inspected unit only
+RegisterAll(statEvents)
+RegisterAll(inventoryEvents)
+RegisterAll(otherEvents)
+
+-- Only the player and the inspected unit matter
 local function IsRelevantUnit(unit)
-    if not unit then
-        return true
-    end
-    if unit == "player" then
-        return true
-    end
-    local inspectUnit = F:GetInspectUnit()
-    return inspectUnit and unit == inspectUnit
+    return not unit or unit == "player" or unit == F:GetInspectUnit()
 end
 
--- Route Blizzard events to minimal required work
--- PLAYER_LOGIN creates UI before other handlers read it
-events:SetScript("OnEvent", function(self, event, arg)
+events:SetScript("OnEvent", function(_, event, arg)
     if event == "PLAYER_LOGIN" then
         F:Initialize()
         return
     end
-    -- InspectUI and AtlasLoot may load after player login
-    -- Hook lazily created frames when they become available
-    if event == "ADDON_LOADED" then
-        if arg == "Blizzard_InspectUI" and F.panel then
-            F:HookInspect()
-        elseif arg == "GearScoreLite" and F.panel then
-            F:PositionGearScore()
-        end
-        if F.panel and (arg == "AtlasLoot" or arg == "AtlasLootLoader") then
-            F:HookTooltips()
-        end
-        return
-    end
+
     if not F.panel then
         return
     end
 
-    -- InspectFrame may change unit token when target changes
-    -- Always verify identity before reading equipment
+    if event == "ADDON_LOADED" then
+        if arg == "Blizzard_InspectUI" then
+            F:HookInspect()
+        elseif arg == "GearScoreLite" then
+            F:PositionGearScore()
+        elseif arg == "AtlasLoot" or arg == "AtlasLootLoader" then
+            F:HookTooltips()
+        end
+        return
+    end
+
     if event == "PLAYER_TARGET_CHANGED" then
         if InspectFrame and InspectFrame:IsShown() then
             F:Refresh()
         end
         return
     end
-    -- Ignore readiness events for players other than current target
-    -- Never request extra inspection from this handler
+
+    -- Ignore readiness for anyone except the current inspect target
     if event == "INSPECT_READY" then
         local unit = F:GetInspectUnit()
         if not unit then
@@ -622,29 +643,18 @@ events:SetScript("OnEvent", function(self, event, arg)
         F:Refresh()
         return
     end
-    -- Foreign inventory events must not trigger full refresh
-    if event == "UNIT_INVENTORY_CHANGED" and not IsRelevantUnit(arg) then
-        return
-    end
-
-    -- Coalesce overlapping inventory and cache events
-    -- Ticker performs one full refresh after short delay
-    if event == "PLAYER_EQUIPMENT_CHANGED" or
-        event == "UNIT_INVENTORY_CHANGED" or
-        event == "GET_ITEM_INFO_RECEIVED" then
-        F.equipmentDirty = true
-        return
-    end
 
     if event:sub(1, 5) == "UNIT_" and not IsRelevantUnit(arg) then
         return
     end
 
-    -- Update visible statistics immediately on aura or rating changes
-    -- Avoid socket and source scans for stat-only events
+    if inventoryEvents[event] then
+        F.equipmentDirty = true
+        return
+    end
+
     if statEvents[event] then
-        if F.panel and F.panel:IsVisible() and
-            F.currentTab == "stats" then
+        if F.panel:IsVisible() and F.currentTab == "stats" then
             F:RefreshStats()
         end
         return
@@ -653,87 +663,73 @@ events:SetScript("OnEvent", function(self, event, arg)
     F:Refresh()
 end)
 
--- Lightweight timer for batched updates and layout checks
--- Slow fallback refresh helps incomplete client item cache
--- No ticker work is needed when both Blizzard windows are closed
+-- Ticker: batched refresh, panel position check and slow fallback refresh
+-- Hidden frames get no OnUpdate, so ShowFor wakes it and it sleeps when both windows close
 local ticker = CreateFrame("Frame")
 F.ticker = ticker
--- Hidden frames do not receive OnUpdate in WoW 3.3.5a
--- ShowFor wakes ticker when Character or Inspect opens
--- Closing last equipment window puts ticker back to sleep
 ticker:Hide()
-local refreshElapsed, anchorElapsed, cacheElapsed = 0, 0, 0
-ticker:SetScript("OnUpdate", function(self, delta)
-    local characterShown = PaperDollFrame and PaperDollFrame:IsShown()
+
+local batchElapsed, anchorElapsed, fallbackElapsed = 0, 0, 0
+
+ticker:SetScript("OnUpdate", function(frame, delta)
     local inspectShown = InspectFrame and InspectFrame:IsShown()
-    if not characterShown and not inspectShown then
-        refreshElapsed, anchorElapsed, cacheElapsed = 0, 0, 0
+    if not PaperDollFrame:IsShown() and not inspectShown then
+        batchElapsed, anchorElapsed, fallbackElapsed = 0, 0, 0
         F.equipmentDirty = false
-        self:Hide()
+        frame:Hide()
         return
     end
-    -- Delay related inventory notifications by one tenth second
+
     if F.equipmentDirty then
-        cacheElapsed = cacheElapsed + delta
-        if cacheElapsed >= 0.10 then
+        batchElapsed = batchElapsed + delta
+        if batchElapsed >= 0.1 then
+            batchElapsed = 0
             F.equipmentDirty = false
-            cacheElapsed = 0
             F:Refresh()
         end
     end
+
     anchorElapsed = anchorElapsed + delta
-    -- Reposition side panels only when their parent window moves
     if anchorElapsed >= 0.5 then
         anchorElapsed = 0
-        if F.panel and F.panel:IsShown() then
+        if F.panel:IsShown() then
             F:SyncPanelPosition(F.panel, CharacterFrame)
         end
         if F.inspectPanel and F.inspectPanel:IsShown() then
             F:SyncPanelPosition(F.inspectPanel, InspectFrame)
         end
     end
-    refreshElapsed = refreshElapsed + delta
-    -- Inspect uses faster fallback polling while remote items load
-    local interval = inspectShown and 3 or 8
-    if refreshElapsed >= interval then
-        refreshElapsed = 0
+
+    -- Inspect polls faster while remote items are loading
+    fallbackElapsed = fallbackElapsed + delta
+    if fallbackElapsed >= (inspectShown and 3 or 8) then
+        fallbackElapsed = 0
         F:Refresh()
     end
 end)
 
--- Slash commands keep options small and avoid separate settings UI
--- Commands change current tab, icon opacity or tooltip formatting
+-- Slash commands
+
 SLASH_FUSIONGEAR1 = "/fusiongear"
 SLASH_FUSIONGEAR2 = "/fg"
+
 SlashCmdList.FUSIONGEAR = function(message)
-    if not F.panel then
-        return
-    end
-    local command, argument = message:match("^(%S+)%s*(.-)$")
-    command = command or ""
-    if command == "sources" then
-        F:SetTab("sources")
-    elseif command == "stats" then
-        F:SetTab("stats")
+    local command, argument = message:lower():match("^(%S+)%s*(.-)$")
+
+    if command == "stats" or command == "sources" then
+        F:SetTab(command)
     elseif command == "help" then
-        DEFAULT_CHAT_FRAME:AddMessage(
-            "FusionGear: /fg stats, /fg sources, /fg tooltip on|off, /fg icons 20-100"
-        )
-    -- Icon opacity expects percent and stores fraction from 0 to 1
+        Print("/fg stats, /fg sources, /fg tooltip on|off, /fg icons 20-100")
     elseif command == "icons" then
         local percent = tonumber(argument)
         if percent and percent >= 20 and percent <= 100 then
             FusionGearDB.iconAlpha = percent / 100
             F:RefreshEquipmentOpacity()
         else
-            DEFAULT_CHAT_FRAME:AddMessage("FusionGear: usage /fg icons 20-100 (default 80)")
+            Print("usage /fg icons 20-100 (default 80)")
         end
-    -- Enable or disable addon formatting without touching Blizzard API
     elseif command == "tooltip" then
         local settings = FusionGearDB.tooltips
-        if type(settings) ~= "table" then
-            return
-        end
         if argument == "on" then
             settings.enabled = true
         elseif argument == "off" then
@@ -741,7 +737,7 @@ SlashCmdList.FUSIONGEAR = function(message)
         else
             settings.enabled = not settings.enabled
         end
-        DEFAULT_CHAT_FRAME:AddMessage("FusionGear tooltips: " .. (settings.enabled and "On" or "Off"))
+        Print("tooltips " .. (settings.enabled and "On" or "Off"))
     else
         F:TogglePanel()
     end
