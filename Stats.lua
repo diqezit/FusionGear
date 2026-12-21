@@ -9,6 +9,9 @@ local names = F.StatNames
 -- Two columns of native Wrath stat categories
 -- Each row stores display label and Blizzard helper suffix
 -- Optional third value is Stat index or combat rating constant
+-- Optional fourth value names the part Blizzard keeps in the tooltip only
+-- percent appends rating bonus, rating appends combat rating, armorpen appends armor penetration
+-- RawRating reads GetCombatRating directly because native SetRating gives empty text for it
 -- Row order controls appearance in player side panel
 local groups = {
     {
@@ -28,9 +31,9 @@ local groups = {
                 { "Damage", "Damage" },
                 { "Speed", "AttackSpeed" },
                 { "Attack Power", "AttackPower" },
-                { names.TOHIT, "Rating", "CR_HIT_MELEE" },
-                { names.CRIT, "MeleeCritChance" },
-                { names.EXPERTISE, "Expertise" },
+                { names.TOHIT, "Rating", "CR_HIT_MELEE", "percent" },
+                { names.CRIT, "MeleeCritChance", "CR_CRIT_MELEE", "rating" },
+                { names.EXPERTISE, "Expertise", "CR_EXPERTISE", "rating" },
             },
         },
         {
@@ -39,9 +42,9 @@ local groups = {
                 { "Damage", "RangedDamage" },
                 { "Speed", "RangedAttackSpeed" },
                 { "Attack Power", "RangedAttackPower" },
-                { names.TOHIT, "Rating", "CR_HIT_RANGED" },
-                { names.CRIT, "RangedCritChance" },
-                { names.HASTE, "Rating", "CR_HASTE_RANGED" },
+                { names.TOHIT, "Rating", "CR_HIT_RANGED", "percent" },
+                { names.CRIT, "RangedCritChance", "CR_CRIT_RANGED", "rating" },
+                { names.HASTE, "RawRating", "CR_HASTE_RANGED", "percent" },
             },
         },
     },
@@ -51,9 +54,9 @@ local groups = {
             rows = {
                 { "Spell Power", "SpellBonusDamage" },
                 { "Healing", "SpellBonusHealing" },
-                { names.TOHIT, "Rating", "CR_HIT_SPELL" },
-                { names.CRIT, "SpellCritChance" },
-                { names.HASTE, "SpellHaste" },
+                { names.TOHIT, "Rating", "CR_HIT_SPELL", "percent" },
+                { names.CRIT, "SpellCritChance", "CR_CRIT_SPELL", "rating" },
+                { names.HASTE, "SpellHaste", "CR_HASTE_SPELL", "percent" },
                 { "Mana / 5 sec", "ManaRegen" },
             },
         },
@@ -62,78 +65,86 @@ local groups = {
             rows = {
                 { "Armor", "Armor" },
                 { "Defense", "Defense" },
-                { names.DODGE, "Dodge" },
-                { names.PARRY, "Parry" },
-                { "Block", "Block" },
+                { names.DODGE, "Dodge", "CR_DODGE", "rating" },
+                { names.PARRY, "Parry", "CR_PARRY", "rating" },
+                { "Block", "Block", "CR_BLOCK", "rating" },
                 { "Resilience", "Resilience" },
             },
         },
         {
             title = "SECONDARY",
             rows = {
-                { "Armor Pen.", "Rating", "CR_ARMOR_PENETRATION" },
+                { "Armor Pen.", "RawRating", "CR_ARMOR_PENETRATION", "armorpen" },
                 { "Spell Pen.", "SpellPenetration" },
-                { "Melee Haste", "Rating", "CR_HASTE_MELEE" },
+                { "Melee Haste", "RawRating", "CR_HASTE_MELEE", "percent" },
                 { "Defense Rating", "Rating", "CR_DEFENSE_SKILL" },
             },
         },
     },
 }
 
+-- Build the part Blizzard keeps in the tooltip for each extra type
+-- Every row uses the same suffix format so values stay consistent
+local extraSuffix = {
+    percent = function(id)
+        return format(" (%.2f%%)", GetCombatRatingBonus(id))
+    end,
+    rating = function(id)
+        return " (" .. GetCombatRating(id) .. ")"
+    end,
+    armorpen = function()
+        return format(" (%.2f%%)", GetArmorPenetration())
+    end,
+}
+
 -- Blizzard helpers expect named Label and StatText children
 -- Build invisible frame with exact names they can access
 -- Proxy is calculation target and never appears on screen
-local function CreateStatProxy(index)
-    local name = "FusionGearStatProxy" .. index
+local function CreateStatProxy()
+    local name = "FusionGearStatProxy"
     local frame = CreateFrame("Frame", name, F.hiddenStatParent)
     frame:SetSize(1, 1)
     frame:CreateFontString(name .. "Label", "OVERLAY", "GameFontNormalSmall")
-    local text = frame:CreateFontString(name .. "StatText", "OVERLAY", "GameFontHighlightSmall")
-    frame.value = text
+    frame.value = frame:CreateFontString(name .. "StatText", "OVERLAY", "GameFontHighlightSmall")
     return frame
 end
 
 -- Call original PaperDoll function to compute stat value
 -- Clear old tooltip and RGB values before every calculation
 -- Native functions may write color into text or FontString
-local function UpdateProxy(row)
-    local func = row.func
+local function UpdateProxy(proxy, row)
     local id = row.arg
-    row.proxy.tooltip = nil
-    row.proxy.tooltip2 = nil
+    local value = proxy.value
 
-    row.proxy.value:SetTextColor(1, 1, 1)
+    proxy.tooltip = nil
+    proxy.tooltip2 = nil
+    value:SetText("")
+    value:SetTextColor(1, 1, 1)
+    -- Native SetRating gives empty text for haste and armor pen. indexes, read the rating directly
+    if row.method == "RawRating" then
+        value:SetText(id and GetCombatRating(id) or "")
     -- Blizzard helpers differ in number of required arguments
     -- Pass stat or rating ID only to functions that need one
-    if type(func) == "function" then
+    elseif type(row.func) == "function" then
         if row.method == "Stat" or row.method == "Rating" then
             if id then
-                func(row.proxy, id)
+                row.func(proxy, id)
             else
-                row.proxy.value:SetText("0")
+                value:SetText("0")
             end
         else
-            func(row.proxy)
+            row.func(proxy)
         end
-    else
-        row.proxy.value:SetText("")
     end
-    return row.proxy.value:GetText() or ""
-end
 
--- Use help text produced by native PaperDoll helper
--- No separate stat descriptions are maintained here
-local function ShowStatTooltip(self)
-    local stat = self.statRow
-    if not stat or not stat.proxy.tooltip then
-        return
+    local text = value:GetText() or ""
+    -- Append the part Blizzard shows in the tooltip only so no hover is needed
+    -- Missing rating constant keeps the native value without extra
+    local suffix = row.extra and extraSuffix[row.extra]
+    if suffix and id then
+        text = text .. suffix(id)
     end
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:SetText(stat.proxy.tooltip, 1, 1, 1, true)
-    if stat.proxy.tooltip2 then
-        GameTooltip:AddLine(stat.proxy.tooltip2, 1, 0.82, 0, true)
-    end
-    GameTooltip:Show()
+    return text
 end
 
 -- Draw category caption and divider once at frame creation
@@ -150,27 +161,19 @@ local function CreateGroupHeading(frame, title, left, top)
 end
 
 -- Create visible label and value for one statistic
--- Attach hidden Blizzard proxy used to calculate its value
 -- Resolve function and rating ID once rather than each refresh
-local function CreateStatRow(frame, entry, left, top, index)
-    local rowFrame = CreateFrame("Frame", nil, frame)
-    rowFrame:SetPoint("TOPLEFT", frame, "TOPLEFT", left + 4, -top + 2)
-    rowFrame:SetSize(173, 16)
-    rowFrame:EnableMouse(true)
-    rowFrame:SetScript("OnEnter", ShowStatTooltip)
-    rowFrame:SetScript("OnLeave", function()
-        GameTooltip:Hide()
-    end)
-
-    local label = rowFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    label:SetPoint("LEFT", rowFrame, "LEFT", 2, 0)
-    label:SetWidth(104)
+local function CreateStatRow(frame, entry, left, top)
+    -- Label and value widths leave room for rating plus percent in one value
+    -- Both anchor to the row center line so rows need no frame of their own
+    local label = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    label:SetPoint("LEFT", frame, "TOPLEFT", left + 6, -top - 6)
+    label:SetWidth(88)
     label:SetJustifyH("LEFT")
     label:SetText(entry[1])
 
-    local value = rowFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    value:SetPoint("RIGHT", rowFrame, "RIGHT", 0, 0)
-    value:SetWidth(70)
+    local value = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    value:SetPoint("RIGHT", frame, "TOPLEFT", left + 177, -top - 6)
+    value:SetWidth(83)
     value:SetJustifyH("RIGHT")
 
     local arg = entry[3]
@@ -179,15 +182,13 @@ local function CreateStatRow(frame, entry, left, top, index)
         arg = _G[arg]
     end
 
-    local stat = {
+    return {
         method = entry[2],
         func = _G["PaperDollFrame_Set" .. entry[2]],
         arg = arg,
-        proxy = CreateStatProxy(index),
+        extra = entry[4],
         value = value,
     }
-    rowFrame.statRow = stat
-    return stat
 end
 
 -- Draw subtle divider between values in same category
@@ -206,8 +207,7 @@ local function CreateStatGroup(frame, group, left, top)
     top = top + 18
 
     for index, entry in ipairs(group.rows) do
-        local stat = CreateStatRow(frame, entry, left, top, #frame.rows + 1)
-        frame.rows[#frame.rows + 1] = stat
+        frame.rows[#frame.rows + 1] = CreateStatRow(frame, entry, left, top)
 
         if index < #group.rows then
             CreateRowSeparator(frame, left, top)
@@ -229,6 +229,8 @@ function F:CreateStats(parent)
     -- Hide proxy parent so calculation FontStrings never render
     self.hiddenStatParent = CreateFrame("Frame", nil, UIParent)
     self.hiddenStatParent:Hide()
+    -- Attach hidden Blizzard proxy used to calculate every value
+    self.statProxy = CreateStatProxy()
 
     for column, columnGroups in ipairs(groups) do
         local left = (column - 1) * 187
@@ -250,15 +252,16 @@ function F:RefreshStats()
         return
     end
 
+    local proxy = self.statProxy
     for _, row in ipairs(self.statsFrame.rows) do
         -- One broken native helper should not blank entire panel
         -- Inline color tags stay in text while RGB uses native result
-        local ok, display = pcall(UpdateProxy, row)
+        local ok, display = pcall(UpdateProxy, proxy, row)
         row.value:SetText(ok and display or "")
 
         local red, green, blue = 1, 1, 1
         if ok then
-            red, green, blue = row.proxy.value:GetTextColor()
+            red, green, blue = proxy.value:GetTextColor()
         end
         row.value:SetTextColor(red, green, blue)
     end
